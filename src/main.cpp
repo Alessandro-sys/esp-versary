@@ -11,10 +11,17 @@
 // =====================================================================
 
 // Testo iniziale. Usa "\n" per andare a capo.
-const char *INTRO_TEXT = "Hello\nWorld!";
+const char *INTRO_TEXT = "3 anni di\nTI AMO";
+
+// Colore di ogni riga del testo iniziale, in formato 0xRRGGBB (come nei colori web).
+// Se le righe sono più dei colori, le ultime usano l'ultimo colore.
+const uint32_t INTRO_LINE_COLORS[] = {
+  0xFFFFFF,  // riga 1: bianco
+  0xB873FF,  // riga 2: viola chiaro, leggibile sul nero
+};
 
 // Dimensione del testo iniziale (1 = piccolo ... 4 = come "Hello World")
-const uint8_t INTRO_TEXT_SIZE = 4;
+const uint8_t INTRO_TEXT_SIZE = 3;
 
 // Per quanto resta il testo iniziale prima del carosello (ms).
 // Un colpo sulla scheda lo salta subito. 0 = resta finché non dai un colpo.
@@ -82,7 +89,13 @@ void drawCentered(const char *text, int16_t y, uint8_t size, uint16_t color) {
 
 // Disegna un testo su più righe, centrato orizzontalmente e verticalmente
 // attorno a centerY. Restituisce la y sotto l'ultima riga.
-int16_t drawMultiline(const char *text, int16_t centerY, uint8_t size, uint16_t color) {
+uint16_t hexTo565(uint32_t c) {
+  return ((c >> 8) & 0xF800) | ((c >> 5) & 0x07E0) | ((c & 0xFF) >> 3);
+}
+
+// colors: un colore per riga (opzionale); se nullo usa `color` per tutte
+int16_t drawMultiline(const char *text, int16_t centerY, uint8_t size, uint16_t color,
+                      const uint32_t *colors = nullptr, int nColors = 0) {
   std::vector<String> lines;
   String s(text);
   int start = 0;
@@ -94,8 +107,10 @@ int16_t drawMultiline(const char *text, int16_t centerY, uint8_t size, uint16_t 
   }
   const int16_t lineH = 8 * size + 8;  // font base alto 8 px + interlinea
   int16_t y = centerY - (lines.size() * lineH) / 2;
-  for (auto &line : lines) {
-    drawCentered(line.c_str(), y, size, color);
+  for (size_t i = 0; i < lines.size(); i++) {
+    auto &line = lines[i];
+    uint16_t c = colors && nColors ? hexTo565(colors[min((int)i, nColors - 1)]) : color;
+    drawCentered(line.c_str(), y, size, c);
     y += lineH;
   }
   return y;
@@ -131,14 +146,14 @@ int voltageToPercent(float v) {
 }
 
 void drawBattery(int pct, int16_t y) {
-  const int16_t iconW = 32, iconH = 16, nubW = 3, gap = 8;
+  const int16_t iconW = 20, iconH = 10, nubW = 2, gap = 5;
 
   char label[8];
   snprintf(label, sizeof(label), "%d%%", pct);
 
   int16_t x1, y1;
   uint16_t tw, th;
-  gfx->setTextSize(2);
+  gfx->setTextSize(1);
   gfx->getTextBounds("100%", 0, 0, &x1, &y1, &tw, &th);
 
   int16_t totalW = iconW + nubW + gap + tw;
@@ -153,7 +168,7 @@ void drawBattery(int pct, int16_t y) {
   if (fillW > 0) gfx->fillRect(x + 2, y + 2, fillW, iconH - 4, color);
 
   gfx->setTextColor(RGB565_WHITE);
-  gfx->setCursor(x + iconW + nubW + gap, y + 1);
+  gfx->setCursor(x + iconW + nubW + gap, y + 1);  // testo piccolo (8 px) allineato all'icona
   gfx->print(label);
 }
 
@@ -309,16 +324,103 @@ void showImage(int index) {
 }
 
 // ---------------------------------------------------------------------
+//  Sfondo a fiorellini
+// ---------------------------------------------------------------------
+
+uint16_t rgb(uint8_t r, uint8_t g, uint8_t b) {
+  return ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3);
+}
+
+// Generatore pseudo-casuale con seme fisso: i fiori sono sempre nella stessa posizione
+uint32_t rngState;
+uint32_t rnd(uint32_t n) {
+  rngState = rngState * 1664525u + 1013904223u;
+  return (rngState >> 8) % n;
+}
+
+struct Box { int16_t x0, y0, x1, y1; };
+
+bool overlaps(int16_t cx, int16_t cy, int16_t r, const Box &b) {
+  return cx + r > b.x0 && cx - r < b.x1 && cy + r > b.y0 && cy - r < b.y1;
+}
+
+void drawFlower(int16_t cx, int16_t cy, int16_t r, uint16_t petal, uint16_t center) {
+  const int petals = 5;
+  float a0 = rnd(628) / 100.0f;  // rotazione casuale
+  int16_t pr = max(2, r * 45 / 100);
+  for (int i = 0; i < petals; i++) {
+    float a = a0 + i * 2 * PI / petals;
+    gfx->fillCircle(cx + cosf(a) * r * 0.6f, cy + sinf(a) * r * 0.6f, pr, petal);
+  }
+  gfx->fillCircle(cx, cy, max(1, r * 30 / 100), center);
+}
+
+// Riempie lo schermo rotondo di fiorellini, lasciando libere le zone in `keep`
+void drawFlowerBackground(const Box *keep, int nKeep) {
+  const uint16_t petals[] = {
+    rgb(255, 182, 193),  // rosa
+    rgb(255, 255, 255),  // bianco
+    rgb(200, 162, 255),  // lilla
+    rgb(255, 120, 160),  // rosa acceso
+    rgb(170, 210, 255),  // azzurro
+  };
+  const uint16_t centers[] = { rgb(255, 214, 0), rgb(255, 160, 60) };
+  const int16_t cell = 24;
+
+  rngState = 20231211;
+  for (int16_t gy = 0; gy < 240; gy += cell) {
+    for (int16_t gx = 0; gx < 240; gx += cell) {
+      int16_t r = 5 + rnd(6);
+      int16_t cx = gx + r + rnd(cell - r);
+      int16_t cy = gy + r + rnd(cell - r);
+      uint16_t petal = petals[rnd(5)];
+      uint16_t center = centers[rnd(2)];
+      if (rnd(100) < 10) continue;  // qualche buco, per non sembrare una griglia
+
+      int16_t dx = cx - 120, dy = cy - 120;
+      if (sqrtf(dx * dx + dy * dy) > 120) continue;  // centro fuori dallo schermo rotondo
+      bool blocked = false;
+      for (int i = 0; i < nKeep; i++) blocked |= overlaps(cx, cy, r + 3, keep[i]);
+      if (blocked) continue;
+      drawFlower(cx, cy, r, petal, center);
+    }
+  }
+}
+
+// Rettangolo occupato da un testo su più righe centrato su centerY
+Box textBlockBox(const char *text, int16_t centerY, uint8_t size) {
+  int lines = 1, len = 0, maxLen = 0;
+  for (const char *c = text; *c; c++) {
+    if (*c == '\n') { lines++; len = 0; } else if (++len > maxLen) maxLen = len;
+  }
+  const int16_t lineH = 8 * size + 8;
+  int16_t w = maxLen * 6 * size, h = lines * lineH;
+  int16_t top = centerY - h / 2;
+  return { (int16_t)(120 - w / 2), top, (int16_t)(120 + w / 2), (int16_t)(top + h - 8) };
+}
+
+// ---------------------------------------------------------------------
 //  Schermate
 // ---------------------------------------------------------------------
 
+const int16_t BATTERY_Y = 210;  // batteria in fondo allo schermo
+
 void showIntro() {
   gfx->fillScreen(RGB565_BLACK);
-  gfx->drawCircle(120, 120, 118, RGB565_CYAN);
-  gfx->drawCircle(120, 120, 116, RGB565_CYAN);
-  int16_t bottom = drawMultiline(INTRO_TEXT, SHOW_BATTERY_ON_INTRO ? 105 : 120, INTRO_TEXT_SIZE, RGB565_WHITE);
+
+  const int16_t textCenterY = 115;
+  const int16_t margin = 8;
+  Box text = textBlockBox(INTRO_TEXT, textCenterY, INTRO_TEXT_SIZE);
+  Box keep[2] = {
+    { (int16_t)(text.x0 - margin), (int16_t)(text.y0 - margin), (int16_t)(text.x1 + margin), (int16_t)(text.y1 + margin) },
+    { 85, (int16_t)(BATTERY_Y - 6), 155, 240 },  // zona della batteria
+  };
+  drawFlowerBackground(keep, SHOW_BATTERY_ON_INTRO ? 2 : 1);
+
+  drawMultiline(INTRO_TEXT, textCenterY, INTRO_TEXT_SIZE, RGB565_WHITE,
+                INTRO_LINE_COLORS, sizeof(INTRO_LINE_COLORS) / sizeof(INTRO_LINE_COLORS[0]));
   if (SHOW_BATTERY_ON_INTRO) {
-    drawBattery(voltageToPercent(readBatteryVoltage()), bottom + 12);
+    drawBattery(voltageToPercent(readBatteryVoltage()), BATTERY_Y);
   }
 }
 
