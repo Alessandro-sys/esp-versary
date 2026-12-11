@@ -1,0 +1,9 @@
+.pio/
+.vscode/
+__pycache__/
+
+# Foto personali: restano solo in locale
+immagini/*
+!immagini/.gitkeep
+data/*
+!data/.gitkeep
