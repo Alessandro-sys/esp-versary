@@ -3,6 +3,8 @@
 #include <JPEGDEC.h>
 #include <LittleFS.h>
 #include <Wire.h>
+#include <esp_sleep.h>
+#include <driver/gpio.h>
 #include <vector>
 #include <algorithm>
 
@@ -33,8 +35,24 @@ const uint32_t IDLE_RETURN_MS = 15000;
 // Mostra l'indicatore della batteria sotto il testo iniziale
 const bool SHOW_BATTERY_ON_INTRO = true;
 
-// Sensibilità del colpo: quanti "g" di scossone servono. Più basso = più sensibile.
-const float TAP_THRESHOLD_G = 0.8f;
+// Forza del colpo per cambiare foto: quanti "g" di scossone servono.
+// Più alto = serve un colpo più deciso. (Prendere in mano la scheda arriva a ~1 g.)
+const float TAP_THRESHOLD_G = 1.8f;
+
+// Forza del colpo per riaccendere la scheda quando dorme (in "g").
+// Vale solo se il colpo è isolato, cioè se subito prima la scheda era tranquilla.
+// (Prenderla in mano arriva a ~1.9 g, un colpo voluto sta di solito tra 2.5 e 8 g.)
+const float WAKE_TAP_THRESHOLD_G = 2.5f;
+
+// Un colpo forte almeno così la riaccende sempre, anche se si stava muovendo.
+const float WAKE_STRONG_TAP_G = 4.0f;
+
+// Dopo quanto tempo senza colpi la scheda si spegne (ms). 0 = mai.
+const uint32_t SLEEP_AFTER_MS = 30000;
+
+// Sotto questa tensione la batteria è quasi scarica: la scheda dorme
+// e non si riaccende finché non la ricarichi.
+const float BATTERY_EMPTY_V = 3.35f;
 
 // Pausa minima tra due colpi (ms), evita doppi scatti
 const uint32_t TAP_COOLDOWN_MS = 400;
@@ -187,12 +205,64 @@ bool imuRead(uint8_t reg, uint8_t *buf, size_t len) {
   Wire.beginTransmission(IMU_ADDR);
   Wire.write(reg);
   if (Wire.endTransmission(false) != 0) return false;
-  if (Wire.requestFrom((uint8_t)IMU_ADDR, (uint8_t)len) != len) return false;
+  if (Wire.requestFrom((uint16_t)IMU_ADDR, len) != len) return false;
   for (size_t i = 0; i < len; i++) buf[i] = Wire.read();
   return true;
 }
 
+// Comando al sensore tramite il registro CTRL9 (protocollo del QMI8658)
+bool imuCommand(uint8_t cmd) {
+  uint8_t st = 0;
+  imuWrite(0x0A, cmd);
+  uint32_t t = millis();
+  do { imuRead(0x2D, &st, 1); } while (!(st & 0x80) && millis() - t < 200);
+  imuWrite(0x0A, 0x00);  // conferma
+  t = millis();
+  do { imuRead(0x2D, &st, 1); } while ((st & 0x80) && millis() - t < 200);
+  return true;
+}
+
+// --- Memoria FIFO del sensore: registra i movimenti mentre il chip dorme ---
+
+const uint8_t FIFO_CTRL_STREAM_128 = 0x0E;  // modalità stream, 128 campioni
+
+void imuFifoStart() {
+  imuWrite(0x08, 0x00);               // accelerometro spento durante la configurazione
+  imuCommand(0x04);                   // svuota la FIFO
+  imuWrite(0x14, FIFO_CTRL_STREAM_128);
+  imuWrite(0x13, 32);                 // soglia (non usata, leggiamo a intervalli)
+  imuWrite(0x08, 0x21);               // accelerometro acceso
+}
+
+void imuFifoStop() {
+  imuWrite(0x08, 0x00);
+  imuWrite(0x14, 0x00);               // FIFO disattivata
+  imuCommand(0x04);
+  imuWrite(0x08, 0x21);
+}
+
+// Legge i campioni accumulati (in g) e restituisce quanti sono
+int imuFifoRead(float (*out)[3], int maxSamples) {
+  uint8_t cnt[2];
+  if (!imuRead(0x15, cnt, 2)) return 0;
+  int bytes = 2 * (((cnt[1] & 0x03) << 8) | cnt[0]);
+  int samples = min(bytes / 6, maxSamples);
+  if (samples == 0) return 0;
+  imuCommand(0x05);                   // modalità lettura FIFO
+  static uint8_t buf[128 * 6];
+  imuRead(0x17, buf, samples * 6);
+  imuWrite(0x14, FIFO_CTRL_STREAM_128);  // esce dalla modalità lettura
+  const float scale = 1.0f / 4096.0f;
+  for (int i = 0; i < samples; i++) {
+    for (int a = 0; a < 3; a++) {
+      out[i][a] = (int16_t)(buf[i * 6 + a * 2] | (buf[i * 6 + a * 2 + 1] << 8)) * scale;
+    }
+  }
+  return samples;
+}
+
 bool imuBegin() {
+  Wire.setBufferSize(1024);  // per leggere la FIFO in un colpo solo
   Wire.begin(IMU_SDA, IMU_SCL, 400000);
   uint8_t who = 0;
   if (!imuRead(0x00, &who, 1) || who != 0x05) return false;
@@ -200,7 +270,7 @@ bool imuBegin() {
   delay(20);
   imuWrite(0x02, 0x40);  // CTRL1: auto-incremento indirizzi, little endian
   imuWrite(0x03, 0x24);  // CTRL2: accelerometro ±8g, ~500 Hz
-  imuWrite(0x08, 0x01);  // CTRL7: abilita solo l'accelerometro
+  imuWrite(0x08, 0x21);  // CTRL7: accelerometro acceso, segnale "dato pronto" spento
   delay(20);
   return true;
 }
@@ -217,12 +287,12 @@ bool imuReadAccel(float &x, float &y, float &z) {
 }
 
 bool imuOk = false;
+bool tapBaselineReady = false;  // false = riparti dalla posizione attuale
 
 // Un colpo è uno scossone breve e brusco: confronto l'accelerazione attuale
 // con la sua media lenta (che segue la gravità e i movimenti lenti).
 bool detectTap() {
   static float bx = 0, by = 0, bz = 1;
-  static bool init = false;
   static uint32_t lastTap = 0;
   static float peak = 0;
   static uint32_t peakTime = 0;
@@ -231,7 +301,7 @@ bool detectTap() {
   float x, y, z;
   if (!imuReadAccel(x, y, z)) return false;
 
-  if (!init) { bx = x; by = y; bz = z; init = true; }
+  if (!tapBaselineReady) { bx = x; by = y; bz = z; tapBaselineReady = true; }
 
   float dx = x - bx, dy = y - by, dz = z - bz;
   float dev = sqrtf(dx * dx + dy * dy + dz * dz);
@@ -424,6 +494,103 @@ void showIntro() {
   }
 }
 
+// ---------------------------------------------------------------------
+//  Spegnimento automatico (sonno leggero, risveglio con un colpo)
+// ---------------------------------------------------------------------
+
+uint32_t lastActivity = 0;
+
+void displayPower(bool on) {
+  if (on) {
+    gfx->displayOn();
+    delay(20);
+    digitalWrite(LCD_BL, HIGH);
+  } else {
+    digitalWrite(LCD_BL, LOW);
+    gfx->displayOff();
+  }
+}
+
+// Distingue un colpo voluto dai movimenti accidentali (borsa, tasca, presa in mano).
+// Riceve un campione ogni 2 ms: quanto si discosta dalla quiete, in g.
+struct WakeFilter {
+  static constexpr float BUSY_G = 0.8f;       // sopra questo valore la scheda "si muove"
+  static constexpr int CALM_SAMPLES = 150;    // 300 ms di calma richiesti prima del colpo
+  static constexpr int BURST_SAMPLES = 15;    // il picco deve arrivare entro 30 ms
+  bool inBurst = false;
+  int quiet = CALM_SAMPLES, calmBefore = 0, burstLen = 0;
+
+  bool update(float dev) {
+    if (dev >= BUSY_G) {
+      if (!inBurst) { inBurst = true; calmBefore = quiet; burstLen = 0; }
+      quiet = 0;
+    } else {
+      if (quiet < CALM_SAMPLES) quiet++;
+      if (inBurst && quiet >= BURST_SAMPLES) inBurst = false;
+    }
+    if (inBurst) burstLen++;
+    if (dev >= WAKE_STRONG_TAP_G) return true;
+    return dev >= WAKE_TAP_THRESHOLD_G && calmBefore >= CALM_SAMPLES && burstLen <= BURST_SAMPLES;
+  }
+};
+
+// Dorme finché non arriva un colpo deciso. Il sensore registra i movimenti nella
+// sua memoria FIFO; il chip si sveglia 10 volte al secondo per pochi millisecondi,
+// controlla i movimenti registrati e torna a dormire. Display spento.
+void goToSleep() {
+  Serial.println("Vado a dormire");
+  Serial.flush();
+  displayPower(false);
+  gpio_hold_en((gpio_num_t)LCD_BL);  // tiene spenta la retroilluminazione durante il sonno
+
+  imuFifoStart();
+  static float samples[128][3];
+  float bx = 0, by = 0, bz = 1;
+  bool baseInit = false;
+  int settle = 3;
+  WakeFilter filter;
+  uint32_t checks = 0;
+  bool batteryEmpty = false;
+
+  while (true) {
+    // Batteria: controllo una volta al minuto
+    if (checks++ % 600 == 0) batteryEmpty = readBatteryVoltage() < BATTERY_EMPTY_V;
+
+    esp_sleep_enable_timer_wakeup(batteryEmpty ? 5ULL * 60 * 1000000 : 100000);
+    esp_light_sleep_start();
+    if (batteryEmpty) { checks = 0; continue; }
+
+    int n = imuFifoRead(samples, 128);
+    // I primi campioni dopo l'accensione del sensore non sono validi: li scarto
+    if (settle > 0) { settle--; continue; }
+    bool woke = false;
+    float best = 0;
+    for (int i = 0; i < n; i++) {
+      float x = samples[i][0], y = samples[i][1], z = samples[i][2];
+      if (!baseInit) { bx = x; by = y; bz = z; baseInit = true; }
+      float dx = x - bx, dy = y - by, dz = z - bz;
+      float dev = sqrtf(dx * dx + dy * dy + dz * dz);
+      bx += 0.05f * dx; by += 0.05f * dy; bz += 0.05f * dz;
+      if (dev > best) best = dev;
+      if (filter.update(dev)) woke = true;
+    }
+    if (DEBUG_TAP && best > 0.25f) {
+      Serial.printf("[sonno] %d campioni, scossone: %.2f g%s\n", n, best, woke ? "  -> SVEGLIA" : "");
+      Serial.flush();
+    }
+    if (woke) break;
+  }
+
+  imuFifoStop();
+  gpio_hold_dis((gpio_num_t)LCD_BL);
+  Serial.println("Sveglia!");
+  screen = Screen::Intro;
+  showIntro();
+  displayPower(true);
+  tapBaselineReady = false;  // la scheda può aver cambiato posizione
+  introStart = lastActivity = millis();
+}
+
 void setup() {
   Serial.begin(115200);
 
@@ -442,11 +609,17 @@ void setup() {
   loadImageList();
 
   showIntro();
-  introStart = millis();
+  introStart = lastActivity = millis();
 }
 
 void loop() {
   bool tap = detectTap();
+  if (tap) lastActivity = millis();
+
+  if (SLEEP_AFTER_MS > 0 && millis() - lastActivity >= SLEEP_AFTER_MS) {
+    goToSleep();
+    return;
+  }
 
   if (screen == Screen::Intro) {
     bool timeUp = INTRO_DURATION_MS > 0 && millis() - introStart >= INTRO_DURATION_MS;
