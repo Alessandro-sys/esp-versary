@@ -3,8 +3,6 @@
 #include <JPEGDEC.h>
 #include <LittleFS.h>
 #include <Wire.h>
-#include <esp_sleep.h>
-#include <driver/gpio.h>
 #include <vector>
 #include <algorithm>
 
@@ -13,7 +11,7 @@
 // =====================================================================
 
 // Testo iniziale. Usa "\n" per andare a capo.
-const char *INTRO_TEXT = "3 anni di\nTI AMO";
+const char *INTRO_TEXT = "3 anni di\nNOI";
 
 // Colore di ogni riga del testo iniziale, in formato 0xRRGGBB (come nei colori web).
 // Se le righe sono più dei colori, le ultime usano l'ultimo colore.
@@ -29,8 +27,16 @@ const uint8_t INTRO_TEXT_SIZE = 3;
 // Un colpo sulla scheda lo salta subito. 0 = resta finché non dai un colpo.
 const uint32_t INTRO_DURATION_MS = 0;
 
-// Dopo quanto tempo fermi su una foto si torna al testo iniziale (ms). 0 = mai.
+// Dopo quanto tempo senza colpi sulle foto si torna al testo iniziale (ms). 0 = mai.
 const uint32_t IDLE_RETURN_MS = 15000;
+
+// Frase piccola sotto il testo iniziale ("" = nessuna) e il suo colore (0xRRGGBB)
+const char *INTRO_SUBTITLE = "dai un colpetto per i ricordi";
+const uint32_t INTRO_SUBTITLE_COLOR = 0xFFB6C8;  // rosa tenue
+
+// Cuore che batte sopra il testo iniziale
+const bool SHOW_HEART = true;
+const uint32_t HEART_COLOR = 0xFF4F7B;  // rosso rosato
 
 // Mostra l'indicatore della batteria sotto il testo iniziale
 const bool SHOW_BATTERY_ON_INTRO = true;
@@ -38,21 +44,6 @@ const bool SHOW_BATTERY_ON_INTRO = true;
 // Forza del colpo per cambiare foto: quanti "g" di scossone servono.
 // Più alto = serve un colpo più deciso. (Prendere in mano la scheda arriva a ~1 g.)
 const float TAP_THRESHOLD_G = 1.8f;
-
-// Forza del colpo per riaccendere la scheda quando dorme (in "g").
-// Vale solo se il colpo è isolato, cioè se subito prima la scheda era tranquilla.
-// (Prenderla in mano arriva a ~1.9 g, un colpo voluto sta di solito tra 2.5 e 8 g.)
-const float WAKE_TAP_THRESHOLD_G = 2.5f;
-
-// Un colpo forte almeno così la riaccende sempre, anche se si stava muovendo.
-const float WAKE_STRONG_TAP_G = 4.0f;
-
-// Dopo quanto tempo senza colpi la scheda si spegne (ms). 0 = mai.
-const uint32_t SLEEP_AFTER_MS = 30000;
-
-// Sotto questa tensione la batteria è quasi scarica: la scheda dorme
-// e non si riaccende finché non la ricarichi.
-const float BATTERY_EMPTY_V = 3.35f;
 
 // Pausa minima tra due colpi (ms), evita doppi scatti
 const uint32_t TAP_COOLDOWN_MS = 400;
@@ -210,59 +201,7 @@ bool imuRead(uint8_t reg, uint8_t *buf, size_t len) {
   return true;
 }
 
-// Comando al sensore tramite il registro CTRL9 (protocollo del QMI8658)
-bool imuCommand(uint8_t cmd) {
-  uint8_t st = 0;
-  imuWrite(0x0A, cmd);
-  uint32_t t = millis();
-  do { imuRead(0x2D, &st, 1); } while (!(st & 0x80) && millis() - t < 200);
-  imuWrite(0x0A, 0x00);  // conferma
-  t = millis();
-  do { imuRead(0x2D, &st, 1); } while ((st & 0x80) && millis() - t < 200);
-  return true;
-}
-
-// --- Memoria FIFO del sensore: registra i movimenti mentre il chip dorme ---
-
-const uint8_t FIFO_CTRL_STREAM_128 = 0x0E;  // modalità stream, 128 campioni
-
-void imuFifoStart() {
-  imuWrite(0x08, 0x00);               // accelerometro spento durante la configurazione
-  imuCommand(0x04);                   // svuota la FIFO
-  imuWrite(0x14, FIFO_CTRL_STREAM_128);
-  imuWrite(0x13, 32);                 // soglia (non usata, leggiamo a intervalli)
-  imuWrite(0x08, 0x21);               // accelerometro acceso
-}
-
-void imuFifoStop() {
-  imuWrite(0x08, 0x00);
-  imuWrite(0x14, 0x00);               // FIFO disattivata
-  imuCommand(0x04);
-  imuWrite(0x08, 0x21);
-}
-
-// Legge i campioni accumulati (in g) e restituisce quanti sono
-int imuFifoRead(float (*out)[3], int maxSamples) {
-  uint8_t cnt[2];
-  if (!imuRead(0x15, cnt, 2)) return 0;
-  int bytes = 2 * (((cnt[1] & 0x03) << 8) | cnt[0]);
-  int samples = min(bytes / 6, maxSamples);
-  if (samples == 0) return 0;
-  imuCommand(0x05);                   // modalità lettura FIFO
-  static uint8_t buf[128 * 6];
-  imuRead(0x17, buf, samples * 6);
-  imuWrite(0x14, FIFO_CTRL_STREAM_128);  // esce dalla modalità lettura
-  const float scale = 1.0f / 4096.0f;
-  for (int i = 0; i < samples; i++) {
-    for (int a = 0; a < 3; a++) {
-      out[i][a] = (int16_t)(buf[i * 6 + a * 2] | (buf[i * 6 + a * 2 + 1] << 8)) * scale;
-    }
-  }
-  return samples;
-}
-
 bool imuBegin() {
-  Wire.setBufferSize(1024);  // per leggere la FIFO in un colpo solo
   Wire.begin(IMU_SDA, IMU_SCL, 400000);
   uint8_t who = 0;
   if (!imuRead(0x00, &who, 1) || who != 0x05) return false;
@@ -287,12 +226,12 @@ bool imuReadAccel(float &x, float &y, float &z) {
 }
 
 bool imuOk = false;
-bool tapBaselineReady = false;  // false = riparti dalla posizione attuale
 
 // Un colpo è uno scossone breve e brusco: confronto l'accelerazione attuale
 // con la sua media lenta (che segue la gravità e i movimenti lenti).
 bool detectTap() {
   static float bx = 0, by = 0, bz = 1;
+  static bool init = false;
   static uint32_t lastTap = 0;
   static float peak = 0;
   static uint32_t peakTime = 0;
@@ -301,7 +240,7 @@ bool detectTap() {
   float x, y, z;
   if (!imuReadAccel(x, y, z)) return false;
 
-  if (!tapBaselineReady) { bx = x; by = y; bz = z; tapBaselineReady = true; }
+  if (!init) { bx = x; by = y; bz = z; init = true; }
 
   float dx = x - bx, dy = y - by, dz = z - bz;
   float dev = sqrtf(dx * dx + dy * dy + dz * dz);
@@ -474,6 +413,34 @@ Box textBlockBox(const char *text, int16_t centerY, uint8_t size) {
 // ---------------------------------------------------------------------
 
 const int16_t BATTERY_Y = 210;  // batteria in fondo allo schermo
+const int16_t HEART_X = 120, HEART_Y = 52;
+const int16_t HEART_R = 9;      // raggio dei due lobi a riposo
+
+// Cuore: due cerchi e un triangolo. r = raggio dei lobi
+void drawHeart(int16_t cx, int16_t cy, int16_t r, uint16_t color) {
+  gfx->fillCircle(cx - r + 1, cy, r, color);
+  gfx->fillCircle(cx + r - 1, cy, r, color);
+  gfx->fillTriangle(cx - 2 * r + 1, cy + r / 3, cx + 2 * r - 1, cy + r / 3, cx, cy + 2 * r + 2, color);
+  gfx->fillCircle(cx - r + 1 - r / 3, cy - r / 3, max(1, r / 4), RGB565_WHITE);  // riflesso
+}
+
+// Area del cuore alla dimensione massima, da tenere libera dai fiori
+Box heartBox() {
+  int16_t r = HEART_R + 2;
+  return { (int16_t)(HEART_X - 2 * r - 2), (int16_t)(HEART_Y - r - 2), (int16_t)(HEART_X + 2 * r + 2), (int16_t)(HEART_Y + 2 * r + 4) };
+}
+
+// Battito "tu-tum": due colpi ravvicinati, poi pausa. Ridisegna solo quando cambia.
+void updateHeartbeat(bool force = false) {
+  static int lastR = -1;
+  uint32_t t = millis() % 1400;
+  int r = (t < 110 || (t >= 220 && t < 330)) ? HEART_R + 2 : HEART_R;
+  if (!force && r == lastR) return;
+  lastR = r;
+  Box b = heartBox();
+  gfx->fillRect(b.x0, b.y0, b.x1 - b.x0, b.y1 - b.y0, RGB565_BLACK);
+  drawHeart(HEART_X, HEART_Y, r, hexTo565(HEART_COLOR));
+}
 
 void showIntro() {
   gfx->fillScreen(RGB565_BLACK);
@@ -481,114 +448,23 @@ void showIntro() {
   const int16_t textCenterY = 115;
   const int16_t margin = 8;
   Box text = textBlockBox(INTRO_TEXT, textCenterY, INTRO_TEXT_SIZE);
-  Box keep[2] = {
-    { (int16_t)(text.x0 - margin), (int16_t)(text.y0 - margin), (int16_t)(text.x1 + margin), (int16_t)(text.y1 + margin) },
-    { 85, (int16_t)(BATTERY_Y - 6), 155, 240 },  // zona della batteria
-  };
-  drawFlowerBackground(keep, SHOW_BATTERY_ON_INTRO ? 2 : 1);
+  const int16_t subtitleY = text.y1 + 14;
+  int subLen = strlen(INTRO_SUBTITLE);
+  Box keep[4];
+  int nKeep = 0;
+  keep[nKeep++] = { (int16_t)(text.x0 - margin), (int16_t)(text.y0 - margin), (int16_t)(text.x1 + margin), (int16_t)(text.y1 + margin) };
+  if (SHOW_BATTERY_ON_INTRO) keep[nKeep++] = { 85, (int16_t)(BATTERY_Y - 6), 155, 240 };
+  if (SHOW_HEART) keep[nKeep++] = heartBox();
+  if (subLen) keep[nKeep++] = { (int16_t)(120 - subLen * 3 - 6), (int16_t)(subtitleY - 6), (int16_t)(120 + subLen * 3 + 6), (int16_t)(subtitleY + 14) };
+  drawFlowerBackground(keep, nKeep);
 
   drawMultiline(INTRO_TEXT, textCenterY, INTRO_TEXT_SIZE, RGB565_WHITE,
                 INTRO_LINE_COLORS, sizeof(INTRO_LINE_COLORS) / sizeof(INTRO_LINE_COLORS[0]));
+  if (subLen) drawCentered(INTRO_SUBTITLE, subtitleY, 1, hexTo565(INTRO_SUBTITLE_COLOR));
+  if (SHOW_HEART) updateHeartbeat(true);
   if (SHOW_BATTERY_ON_INTRO) {
     drawBattery(voltageToPercent(readBatteryVoltage()), BATTERY_Y);
   }
-}
-
-// ---------------------------------------------------------------------
-//  Spegnimento automatico (sonno leggero, risveglio con un colpo)
-// ---------------------------------------------------------------------
-
-uint32_t lastActivity = 0;
-
-void displayPower(bool on) {
-  if (on) {
-    gfx->displayOn();
-    delay(20);
-    digitalWrite(LCD_BL, HIGH);
-  } else {
-    digitalWrite(LCD_BL, LOW);
-    gfx->displayOff();
-  }
-}
-
-// Distingue un colpo voluto dai movimenti accidentali (borsa, tasca, presa in mano).
-// Riceve un campione ogni 2 ms: quanto si discosta dalla quiete, in g.
-struct WakeFilter {
-  static constexpr float BUSY_G = 0.8f;       // sopra questo valore la scheda "si muove"
-  static constexpr int CALM_SAMPLES = 150;    // 300 ms di calma richiesti prima del colpo
-  static constexpr int BURST_SAMPLES = 15;    // il picco deve arrivare entro 30 ms
-  bool inBurst = false;
-  int quiet = CALM_SAMPLES, calmBefore = 0, burstLen = 0;
-
-  bool update(float dev) {
-    if (dev >= BUSY_G) {
-      if (!inBurst) { inBurst = true; calmBefore = quiet; burstLen = 0; }
-      quiet = 0;
-    } else {
-      if (quiet < CALM_SAMPLES) quiet++;
-      if (inBurst && quiet >= BURST_SAMPLES) inBurst = false;
-    }
-    if (inBurst) burstLen++;
-    if (dev >= WAKE_STRONG_TAP_G) return true;
-    return dev >= WAKE_TAP_THRESHOLD_G && calmBefore >= CALM_SAMPLES && burstLen <= BURST_SAMPLES;
-  }
-};
-
-// Dorme finché non arriva un colpo deciso. Il sensore registra i movimenti nella
-// sua memoria FIFO; il chip si sveglia 10 volte al secondo per pochi millisecondi,
-// controlla i movimenti registrati e torna a dormire. Display spento.
-void goToSleep() {
-  Serial.println("Vado a dormire");
-  Serial.flush();
-  displayPower(false);
-  gpio_hold_en((gpio_num_t)LCD_BL);  // tiene spenta la retroilluminazione durante il sonno
-
-  imuFifoStart();
-  static float samples[128][3];
-  float bx = 0, by = 0, bz = 1;
-  bool baseInit = false;
-  int settle = 3;
-  WakeFilter filter;
-  uint32_t checks = 0;
-  bool batteryEmpty = false;
-
-  while (true) {
-    // Batteria: controllo una volta al minuto
-    if (checks++ % 600 == 0) batteryEmpty = readBatteryVoltage() < BATTERY_EMPTY_V;
-
-    esp_sleep_enable_timer_wakeup(batteryEmpty ? 5ULL * 60 * 1000000 : 100000);
-    esp_light_sleep_start();
-    if (batteryEmpty) { checks = 0; continue; }
-
-    int n = imuFifoRead(samples, 128);
-    // I primi campioni dopo l'accensione del sensore non sono validi: li scarto
-    if (settle > 0) { settle--; continue; }
-    bool woke = false;
-    float best = 0;
-    for (int i = 0; i < n; i++) {
-      float x = samples[i][0], y = samples[i][1], z = samples[i][2];
-      if (!baseInit) { bx = x; by = y; bz = z; baseInit = true; }
-      float dx = x - bx, dy = y - by, dz = z - bz;
-      float dev = sqrtf(dx * dx + dy * dy + dz * dz);
-      bx += 0.05f * dx; by += 0.05f * dy; bz += 0.05f * dz;
-      if (dev > best) best = dev;
-      if (filter.update(dev)) woke = true;
-    }
-    if (DEBUG_TAP && best > 0.25f) {
-      Serial.printf("[sonno] %d campioni, scossone: %.2f g%s\n", n, best, woke ? "  -> SVEGLIA" : "");
-      Serial.flush();
-    }
-    if (woke) break;
-  }
-
-  imuFifoStop();
-  gpio_hold_dis((gpio_num_t)LCD_BL);
-  Serial.println("Sveglia!");
-  screen = Screen::Intro;
-  showIntro();
-  displayPower(true);
-  tapBaselineReady = false;  // la scheda può aver cambiato posizione
-  introStart = lastActivity = millis();
 }
 
 void setup() {
@@ -609,19 +485,24 @@ void setup() {
   loadImageList();
 
   showIntro();
-  introStart = lastActivity = millis();
+  introStart = millis();
 }
 
 void loop() {
   bool tap = detectTap();
-  if (tap) lastActivity = millis();
 
-  if (SLEEP_AFTER_MS > 0 && millis() - lastActivity >= SLEEP_AFTER_MS) {
-    goToSleep();
-    return;
+  // Batteria: aggiorna la percentuale ogni 10 secondi
+  static uint32_t lastBattery = 0;
+  if (millis() - lastBattery >= 10000) {
+    lastBattery = millis();
+    float v = readBatteryVoltage();
+    int pct = voltageToPercent(v);
+    Serial.printf("Batteria: %.3f V -> %d%%\n", v, pct);
+    if (screen == Screen::Intro && SHOW_BATTERY_ON_INTRO) drawBattery(pct, BATTERY_Y);
   }
 
   if (screen == Screen::Intro) {
+    if (SHOW_HEART) updateHeartbeat();
     bool timeUp = INTRO_DURATION_MS > 0 && millis() - introStart >= INTRO_DURATION_MS;
     if (tap || timeUp) {
       screen = Screen::Carousel;
